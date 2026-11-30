@@ -4,6 +4,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QRegularExpression>
+#include <QSet>
 #include <QSettings>
 #include <QVariantMap>
 
@@ -198,15 +199,21 @@ QVariantList Vault::search(const QString &query, int limit) const {
     QList<Hit> hits;
 
     if (query.trimmed().isEmpty()) {
-        int rank = 1000000;
+        // Only the first `limit` are shown, so stop there; a set keeps the
+        // duplicate check cheap in a large folder.
+        const QSet<QString> notes(m_notes.cbegin(), m_notes.cend());
+        QSet<QString> listed;
         for (const QString &path : m_recent) {
             const QString relative = relativeToFolder(path);
-            if (!relative.isEmpty() && m_notes.contains(relative))
-                hits.append({relative, rank--, {}});
+            if (hits.size() < limit && notes.contains(relative) && !listed.contains(relative)) {
+                listed.insert(relative);
+                hits.append({relative, 0, {}});
+            }
         }
         for (const QString &relative : m_notes) {
-            if (!std::any_of(hits.cbegin(), hits.cend(),
-                             [&](const Hit &hit) { return hit.relative == relative; }))
+            if (hits.size() >= limit)
+                break;
+            if (!listed.contains(relative))
                 hits.append({relative, 0, {}});
         }
     } else {
@@ -340,6 +347,25 @@ QString Vault::draftPath(const QString &text) const {
     for (int n = 2; QFileInfo::exists(path); ++n)
         path = root.absoluteFilePath(QStringLiteral("%1 %2.md").arg(name).arg(n));
     return path;
+}
+
+QString Vault::reserveDraftPath(const QString &text) {
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        const QString path = draftPath(text);
+        if (path.isEmpty())
+            return {};
+        QFile file(path);
+        if (file.open(QIODevice::WriteOnly | QIODevice::NewOnly))
+            return path;
+        if (!QFileInfo::exists(path))
+            return {}; // Not a name clash: the folder cannot be written.
+    }
+    return {};
+}
+
+void Vault::releaseDraftPath(const QString &path) {
+    if (QFileInfo(path).size() == 0)
+        QFile::remove(path);
 }
 
 QString Vault::createNote(const QString &name) {

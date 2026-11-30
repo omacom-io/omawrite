@@ -67,6 +67,11 @@ ApplicationWindow {
     onClosing: function(close) {
         if (closeConfirmed || !backend.modified || backend.flushAutoSave())
             return;
+        // Saving found the file changed on disk; that prompt comes first.
+        if (externalChangeDialog.opened) {
+            close.accepted = false;
+            return;
+        }
         if (isFolderDraft()) {
             if (backend.documentText().trim().length === 0) {
                 backend.discardRecovery();
@@ -90,11 +95,20 @@ ApplicationWindow {
         }
         if (!backend.modified) {
             backend.open(url);
+            syncCurrentTab();
             return;
         }
         pendingOpenUrl = url;
         pendingAction = "open";
         unsavedChangesDialog.open();
+    }
+
+    // The current tab follows the file on screen after a save or an open
+    // that went around the tabs, such as the file chooser without a notes
+    // folder. Startup and tab switches set the tabs themselves.
+    function syncCurrentTab() {
+        if (vault.currentTab >= 0)
+            vault.setTabPath(vault.currentTab, vault.pathForUrl(backend.fileUrl));
     }
 
     function currentTabPath() {
@@ -124,6 +138,16 @@ ApplicationWindow {
 
     // Leaving a document saves it as auto-save would; anything that cannot
     // be saved quietly (an untitled draft, a file changed on disk) asks first.
+    // Asks what to do with unsaved changes before the action, unless saving
+    // ran into a file changed on disk: that prompt is already up, and the
+    // action waits until the writer has settled it.
+    function askBeforeLeaving(action) {
+        if (externalChangeDialog.opened)
+            return;
+        pendingAction = action;
+        unsavedChangesDialog.open();
+    }
+
     function leaveNeedsAsking() {
         if (isFolderDraft()) {
             // An empty draft just goes; a written one is saved into the
@@ -143,12 +167,14 @@ ApplicationWindow {
     }
 
     function saveDraftIntoFolder() {
-        var path = vault.draftPath(backend.documentText());
+        var path = vault.reserveDraftPath(backend.documentText());
         if (path.length === 0)
             return false;
         backend.saveAs(vault.urlForPath(path));
-        if (backend.modified || vault.pathForUrl(backend.fileUrl) !== path)
+        if (backend.modified || vault.pathForUrl(backend.fileUrl) !== path) {
+            vault.releaseDraftPath(path);
             return false;
+        }
         vault.noteOpened(path);
         return true;
     }
@@ -156,13 +182,14 @@ ApplicationWindow {
     // Ctrl+T: an empty tab to start writing in. It is named and saved when
     // it is left, so writing never starts with a file name.
     function newNoteTab() {
-        if (isFolderDraft()) {
+        // An empty draft is already a new note; a written one is saved
+        // under its first line and a fresh tab opens beside it.
+        if (isFolderDraft() && backend.documentText().trim().length === 0) {
             editor.forceActiveFocus();
             return;
         }
         if (leaveNeedsAsking()) {
-            pendingAction = "newTab";
-            unsavedChangesDialog.open();
+            askBeforeLeaving("newTab");
             return;
         }
         rememberView();
@@ -184,8 +211,7 @@ ApplicationWindow {
         if (!confirmed && leaveNeedsAsking()) {
             pendingTabPath = path;
             pendingTabReplace = inCurrentTab;
-            pendingAction = "tab";
-            unsavedChangesDialog.open();
+            askBeforeLeaving("tab");
             return;
         }
         // Read after leaving, which may have saved a draft under a name.
@@ -229,8 +255,7 @@ ApplicationWindow {
     // with nothing in it.
     function closeCurrentTab(confirmed) {
         if (!confirmed && leaveNeedsAsking()) {
-            pendingAction = "closeTab";
-            unsavedChangesDialog.open();
+            askBeforeLeaving("closeTab");
             return;
         }
         var current = vault.currentTab;
@@ -312,6 +337,7 @@ ApplicationWindow {
             close();
         } else if (action === "open") {
             backend.open(pendingOpenUrl);
+            syncCurrentTab();
         } else if (action === "tab") {
             openInTab(pendingTabPath, pendingTabReplace, true);
         } else if (action === "closeTab") {
@@ -595,6 +621,8 @@ ApplicationWindow {
         }
 
         function onSaveSucceeded() {
+            // Save As gives the tab its new file.
+            win.syncCurrentTab();
             // Only a save the writer chose in the prompt carries out the
             // pending close or open, never an auto-save that lands meanwhile.
             const confirmed = win.awaitingPendingSave;
@@ -604,12 +632,6 @@ ApplicationWindow {
         }
 
         // Inserting the file leaves the caret at its end; start at the top.
-        // Save As gives the tab its new file.
-        function onFileUrlChanged() {
-            if (!win.switchingTabs && vault.currentTab >= 0)
-                vault.setTabPath(vault.currentTab, vault.pathForUrl(backend.fileUrl));
-        }
-
         function onFileOpened() {
             editor.cursorPosition = 0;
             editorFlick.scrollTo(0);
@@ -646,6 +668,7 @@ ApplicationWindow {
 
         function onFolderSelected(url) {
             vault.folder = vault.pathForUrl(url);
+            win.syncCurrentTab();
             win.openNoteSwitcher();
         }
 

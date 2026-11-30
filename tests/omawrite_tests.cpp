@@ -509,6 +509,44 @@ private slots:
         backend.vault()->setFolder(QString());
     }
 
+    void vaultReservesADraftNameOnlyOnce() {
+        QTemporaryDir notes;
+        QTemporaryDir state;
+        QSettings settings(state.filePath(QStringLiteral("vault.ini")), QSettings::IniFormat);
+        Vault vault(nullptr, &settings);
+        vault.setFolder(notes.path());
+        // Two windows saving drafts with the same first line.
+        const QString first = vault.reserveDraftPath(QStringLiteral("# Idea"));
+        const QString second = vault.reserveDraftPath(QStringLiteral("# Idea"));
+        QCOMPARE(first, notes.filePath(QStringLiteral("Idea.md")));
+        QCOMPARE(second, notes.filePath(QStringLiteral("Idea 2.md")));
+        vault.releaseDraftPath(second);
+        QVERIFY(!QFileInfo::exists(second));
+        // A file with something in it is never released.
+        QFile file(first);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write("kept");
+        file.close();
+        vault.releaseDraftPath(first);
+        QVERIFY(QFileInfo::exists(first));
+    }
+
+    void vaultEmptySearchStopsAtTheLimit() {
+        QTemporaryDir notes;
+        QTemporaryDir state;
+        for (int i = 0; i < 30; ++i)
+            writeNote(notes.path(), QStringLiteral("Note %1.md").arg(i, 2, 10, QLatin1Char('0')));
+        QSettings settings(state.filePath(QStringLiteral("vault.ini")), QSettings::IniFormat);
+        Vault vault(nullptr, &settings);
+        vault.setFolder(notes.path());
+        vault.noteOpened(notes.filePath(QStringLiteral("Note 29.md")));
+        vault.noteOpened(notes.filePath(QStringLiteral("Note 29.md")));
+        const QVariantList results = vault.search(QString(), 10);
+        QCOMPARE(results.size(), 10);
+        QCOMPARE(results.at(0).toMap().value(QStringLiteral("name")).toString(), QStringLiteral("Note 29"));
+        QCOMPARE(results.at(1).toMap().value(QStringLiteral("name")).toString(), QStringLiteral("Note 00"));
+    }
+
     void vaultTurnsOffAndKeepsOnlyTheCurrentTab() {
         QTemporaryDir notes;
         QTemporaryDir state;

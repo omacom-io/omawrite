@@ -78,6 +78,11 @@ public:
     // folder, named after its first line without the heading marks, with a
     // number added when that name is taken. Empty when no folder is set.
     Q_INVOKABLE QString draftPath(const QString &text) const;
+    // Claims that name by creating the file empty, taking the next number
+    // when another window got there first, so two drafts never share a file.
+    Q_INVOKABLE QString reserveDraftPath(const QString &text);
+    // Removes a reserved file the save did not fill.
+    Q_INVOKABLE void releaseDraftPath(const QString &path);
 
     Q_INVOKABLE void noteOpened(const QString &path);
 
