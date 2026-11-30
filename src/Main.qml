@@ -380,6 +380,7 @@ ApplicationWindow {
         objectName: "unsavedChangesDialog"
         fileName: backend.fileName
         darkMode: win.darkMode
+        pageColor: win.pageColor
         textScale: win.textScale
         textColor: win.textColor
         strongTextColor: win.textColor
@@ -408,6 +409,7 @@ ApplicationWindow {
     ExternalChangeDialog {
         id: externalChangeDialog
         darkMode: win.darkMode
+        pageColor: win.pageColor
         textScale: win.textScale
         textColor: win.textColor
         strongTextColor: win.textColor
@@ -423,6 +425,7 @@ ApplicationWindow {
     ShortcutsDialog {
         id: shortcutsDialog
         darkMode: win.darkMode
+        pageColor: win.pageColor
         textScale: win.textScale
         textColor: win.textColor
         activeButtonColor: backend.themeAccent
