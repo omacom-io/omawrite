@@ -68,7 +68,7 @@ ApplicationWindow {
         if (closeConfirmed || !backend.modified || backend.flushAutoSave())
             return;
         // Saving found the file changed on disk; that prompt comes first.
-        if (externalChangeDialog.opened) {
+        if (externalChangeDialog.visible) {
             close.accepted = false;
             return;
         }
@@ -140,9 +140,10 @@ ApplicationWindow {
     // be saved quietly (an untitled draft, a file changed on disk) asks first.
     // Asks what to do with unsaved changes before the action, unless saving
     // ran into a file changed on disk: that prompt is already up, and the
-    // action waits until the writer has settled it.
+    // action waits until the writer has settled it. `visible` rather than
+    // `opened`, which stays false until the prompt's enter transition ends.
     function askBeforeLeaving(action) {
-        if (externalChangeDialog.opened)
+        if (externalChangeDialog.visible)
             return;
         pendingAction = action;
         unsavedChangesDialog.open();
@@ -720,6 +721,7 @@ ApplicationWindow {
 
     ExternalChangeDialog {
         id: externalChangeDialog
+        objectName: "externalChangeDialog"
         darkMode: win.darkMode
         textScale: win.textScale
         textColor: win.textColor
