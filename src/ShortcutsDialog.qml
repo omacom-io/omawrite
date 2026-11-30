@@ -22,6 +22,7 @@ Dialog {
         { key: "Ctrl+Shift+O", desc: qsTr("Open Any File") },
         { key: "Ctrl+N", desc: qsTr("New Window") },
         { key: "Ctrl+P", desc: qsTr("Print") },
+        { key: "Ctrl+T", desc: qsTr("New Note in a Tab"), notes: true },
         { key: "Ctrl+W", desc: qsTr("Close Tab"), notes: true },
         { key: "Ctrl+Tab / Ctrl+PgDown", desc: qsTr("Next Tab"), notes: true },
         { key: "Ctrl+Shift+Tab / Ctrl+PgUp", desc: qsTr("Previous Tab"), notes: true },

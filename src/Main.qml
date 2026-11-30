@@ -67,6 +67,14 @@ ApplicationWindow {
     onClosing: function(close) {
         if (closeConfirmed || !backend.modified || backend.flushAutoSave())
             return;
+        if (isFolderDraft()) {
+            if (backend.documentText().trim().length === 0) {
+                backend.discardRecovery();
+                return;
+            }
+            if (saveDraftIntoFolder())
+                return;
+        }
 
         close.accepted = false;
         pendingAction = "close";
@@ -117,7 +125,52 @@ ApplicationWindow {
     // Leaving a document saves it as auto-save would; anything that cannot
     // be saved quietly (an untitled draft, a file changed on disk) asks first.
     function leaveNeedsAsking() {
+        if (isFolderDraft()) {
+            // An empty draft just goes; a written one is saved into the
+            // notes folder under its first line.
+            if (backend.documentText().trim().length === 0)
+                return false;
+            if (!saveDraftIntoFolder())
+                return true;
+        }
         return backend.modified && !backend.flushAutoSave();
+    }
+
+    // An untitled document in a notes-folder tab, as Ctrl+T opens.
+    function isFolderDraft() {
+        return vault.enabled && vault.currentTab >= 0 && currentTabPath().length === 0
+            && vault.pathForUrl(backend.fileUrl).length === 0;
+    }
+
+    function saveDraftIntoFolder() {
+        var path = vault.draftPath(backend.documentText());
+        if (path.length === 0)
+            return false;
+        backend.saveAs(vault.urlForPath(path));
+        if (backend.modified || vault.pathForUrl(backend.fileUrl) !== path)
+            return false;
+        vault.noteOpened(path);
+        return true;
+    }
+
+    // Ctrl+T: an empty tab to start writing in. It is named and saved when
+    // it is left, so writing never starts with a file name.
+    function newNoteTab() {
+        if (isFolderDraft()) {
+            editor.forceActiveFocus();
+            return;
+        }
+        if (leaveNeedsAsking()) {
+            pendingAction = "newTab";
+            unsavedChangesDialog.open();
+            return;
+        }
+        rememberView();
+        switchingTabs = true;
+        backend.newDocument();
+        switchingTabs = false;
+        vault.openTab("");
+        editor.forceActiveFocus();
     }
 
     // Opens the note in a tab: the one already showing it, a new one beside
@@ -125,10 +178,8 @@ ApplicationWindow {
     // gives way to the note.
     function openInTab(path, inCurrentTab, confirmed) {
         path = vault.cleanPath(path);
-        var current = vault.currentTab;
-        var currentPath = currentTabPath();
         var existing = vault.indexOfTab(path);
-        if (path.length === 0 || (existing >= 0 && existing === current))
+        if (path.length === 0 || (existing >= 0 && existing === vault.currentTab))
             return;
         if (!confirmed && leaveNeedsAsking()) {
             pendingTabPath = path;
@@ -137,6 +188,9 @@ ApplicationWindow {
             unsavedChangesDialog.open();
             return;
         }
+        // Read after leaving, which may have saved a draft under a name.
+        var current = vault.currentTab;
+        var currentPath = currentTabPath();
 
         rememberView();
         switchingTabs = true;
@@ -262,6 +316,13 @@ ApplicationWindow {
             openInTab(pendingTabPath, pendingTabReplace, true);
         } else if (action === "closeTab") {
             closeCurrentTab(true);
+        } else if (action === "newTab") {
+            rememberView();
+            switchingTabs = true;
+            backend.newDocument();
+            switchingTabs = false;
+            vault.openTab("");
+            editor.forceActiveFocus();
         }
     }
 
@@ -435,6 +496,12 @@ ApplicationWindow {
     Shortcut {
         sequence: "Ctrl+Shift+O"
         onActivated: backend.openDialog()
+    }
+
+    Shortcut {
+        sequence: "Ctrl+T"
+        enabled: vault.enabled
+        onActivated: win.newNoteTab()
     }
 
     Shortcut {

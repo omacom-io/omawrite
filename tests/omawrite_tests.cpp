@@ -478,6 +478,26 @@ private slots:
         QCOMPARE(restored.tabs(), QStringList({a}));
     }
 
+    void vaultNamesDraftsAfterTheirFirstLine() {
+        QTemporaryDir notes;
+        QTemporaryDir state;
+        QSettings settings(state.filePath(QStringLiteral("vault.ini")), QSettings::IniFormat);
+        Vault vault(nullptr, &settings);
+        QCOMPARE(vault.draftPath(QStringLiteral("# Anything")), QString());
+        vault.setFolder(notes.path());
+        QCOMPARE(vault.draftPath(QStringLiteral("\n\n## Shopping list\n- eggs")),
+                 notes.filePath(QStringLiteral("Shopping list.md")));
+        QCOMPARE(vault.draftPath(QStringLiteral("Plans: a/b?")),
+                 notes.filePath(QStringLiteral("Plans- a-b-.md")));
+        QCOMPARE(vault.draftPath(QStringLiteral("...hidden")),
+                 notes.filePath(QStringLiteral("hidden.md")));
+        QCOMPARE(vault.draftPath(QStringLiteral("#")), notes.filePath(QStringLiteral("Untitled.md")));
+        writeNote(notes.path(), QStringLiteral("Shopping list.md"));
+        writeNote(notes.path(), QStringLiteral("Shopping list 2.md"));
+        QCOMPARE(vault.draftPath(QStringLiteral("# Shopping list")),
+                 notes.filePath(QStringLiteral("Shopping list 3.md")));
+    }
+
     void vaultTurnsOffAndKeepsOnlyTheCurrentTab() {
         QTemporaryDir notes;
         QTemporaryDir state;

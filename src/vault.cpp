@@ -3,6 +3,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QRegularExpression>
 #include <QSettings>
 #include <QVariantMap>
 
@@ -317,6 +318,28 @@ QString Vault::tabTitle(int index) const {
     if (path.isEmpty())
         return tr("Untitled");
     return QFileInfo(path).completeBaseName();
+}
+
+QString Vault::draftPath(const QString &text) const {
+    if (m_folder.isEmpty())
+        return {};
+    QString name = text.trimmed().section(QLatin1Char('\n'), 0, 0).trimmed();
+    name.remove(QRegularExpression(QStringLiteral("^#+\\s*")));
+    name.replace(QRegularExpression(QStringLiteral("[/\\\\:*?\"<>|\\x00-\\x1f\\x7f]")),
+                 QStringLiteral("-"));
+    name = name.left(100).trimmed();
+    while (name.startsWith(QLatin1Char('.')))
+        name.remove(0, 1);
+    if (name.endsWith(QStringLiteral(".md"), Qt::CaseInsensitive))
+        name.chop(3);
+    if (name.isEmpty())
+        name = tr("Untitled");
+
+    const QDir root(m_folder);
+    QString path = root.absoluteFilePath(name + QStringLiteral(".md"));
+    for (int n = 2; QFileInfo::exists(path); ++n)
+        path = root.absoluteFilePath(QStringLiteral("%1 %2.md").arg(name).arg(n));
+    return path;
 }
 
 QString Vault::createNote(const QString &name) {

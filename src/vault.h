@@ -74,6 +74,11 @@ public:
     // taken, or the file could not be written.
     Q_INVOKABLE QString createNote(const QString &name);
 
+    // Where an untitled draft written in a tab is saved: the vault's top
+    // folder, named after its first line without the heading marks, with a
+    // number added when that name is taken. Empty when no folder is set.
+    Q_INVOKABLE QString draftPath(const QString &text) const;
+
     Q_INVOKABLE void noteOpened(const QString &path);
 
     // Path and URL conversions QML has no tidy way to do itself.

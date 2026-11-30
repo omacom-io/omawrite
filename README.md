@@ -27,6 +27,8 @@ shelf) in the footer and choose a folder of Markdown notes. From then on:
   `Ctrl+Tab` / `Ctrl+Shift+Tab` (or `Ctrl+PgDown` / `Ctrl+PgUp`) move between
   them, `Ctrl+1` to `Ctrl+9` jump to one, and `Ctrl+W` closes it.
 - The tabs come back the next time Omawrite starts.
+- `Ctrl+T` opens an empty tab to write in. When you leave it, it is saved in
+  the notes folder, named after its first line; an empty one just closes.
 - `Ctrl+Shift+O` still opens any file through the file chooser.
 
 Hidden folders such as `.obsidian`, `.git` and `.trash` are skipped. The `×`
