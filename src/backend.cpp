@@ -19,6 +19,7 @@
 #include <QRegularExpression>
 #include <QScreen>
 #include <QSettings>
+#include "vault.h"
 #include <QStandardPaths>
 #include <QStringDecoder>
 #include <QJsonDocument>
@@ -179,7 +180,7 @@ QString Backend::normalizedLinkUrl(const QString &clipboardText) {
     return url.toString();
 }
 
-Backend::Backend(QObject *parent) : QObject(parent) {
+Backend::Backend(QObject *parent) : QObject(parent), m_vault(new Vault(this)) {
     // A settings file truncated by a crash reads back as an empty value, and
     // both that and a NaN would clamp to the smallest size rather than fall
     // back to the default.
@@ -541,8 +542,13 @@ void Backend::printDocument() {
 }
 
 void Backend::newWindow() {
-    const bool started = QProcess::startDetached(QCoreApplication::applicationFilePath(),
-                                                 QStringList());
+    // The new window starts empty rather than reopening this one's tabs.
+    QProcess process;
+    process.setProgram(QCoreApplication::applicationFilePath());
+    QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+    environment.insert(QStringLiteral("OMAWRITE_NEW_WINDOW"), QStringLiteral("1"));
+    process.setProcessEnvironment(environment);
+    const bool started = process.startDetached();
     if (!started)
         setStatus(tr("Could not open a new window."));
 }
@@ -1031,6 +1037,27 @@ void Backend::holdAutoSave(bool held) {
         m_autoSaveTimer.stop();
     else if (m_modified)
         scheduleAutoSave();
+}
+
+void Backend::newDocument() {
+    loadDocumentText(QString());
+    emit fileOpened();
+    clearRecovery();
+    clearKnownFileContents();
+    unwatchFiles();
+    m_autoSaveTimer.stop();
+    m_autoSaveSuspended = false;
+    setFileUrl(QUrl());
+    setModified(false);
+    setStatus(QString());
+}
+
+bool Backend::flushAutoSave() {
+    if (m_modified && m_autoSaveTimer.isActive()) {
+        m_autoSaveTimer.stop();
+        autoSave();
+    }
+    return !m_modified;
 }
 
 void Backend::autoSave() {
