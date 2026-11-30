@@ -1366,6 +1366,12 @@ QUrl Backend::suggestedSaveUrl() const {
     if (m_fileUrl.isLocalFile())
         return m_fileUrl;
 
+    // With a notes folder, a new document is saved at its top, under the
+    // name a draft tab would get.
+    const QString draft = m_vault->draftPath(currentDocumentText());
+    if (!draft.isEmpty())
+        return QUrl::fromLocalFile(draft);
+
     const QString savedDirectory = QSettings().value(lastSaveDirectorySetting).toString();
     const QDir directory = savedDirectory.isEmpty() || !QDir(savedDirectory).exists()
         ? QDir::home()

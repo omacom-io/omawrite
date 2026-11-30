@@ -498,6 +498,17 @@ private slots:
                  notes.filePath(QStringLiteral("Shopping list 3.md")));
     }
 
+    void vaultSavePromptStartsInTheNotesFolder() {
+        QTemporaryDir notes;
+        Backend backend;
+        QVERIFY(!backend.suggestedSaveUrl().toLocalFile().startsWith(notes.path()));
+        backend.vault()->setFolder(notes.path());
+        QCOMPARE(backend.suggestedSaveUrl(),
+                 QUrl::fromLocalFile(notes.filePath(QStringLiteral("Untitled.md"))));
+        // The setting would otherwise carry into the tests that follow.
+        backend.vault()->setFolder(QString());
+    }
+
     void vaultTurnsOffAndKeepsOnlyTheCurrentTab() {
         QTemporaryDir notes;
         QTemporaryDir state;
