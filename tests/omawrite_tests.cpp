@@ -12,6 +12,7 @@
 #include <QQmlContext>
 #include <QQmlEngine>
 #include <QQuickWindow>
+#include <QWheelEvent>
 #include <QQuickStyle>
 #include <QQuickItem>
 #include <QQuickTextDocument>
@@ -3580,6 +3581,53 @@ private slots:
         backend.resetTextSize();
         QCOMPARE(backend.textScale(), 1.5);
         QCOMPARE(Backend().textScale(), 1.0);
+    }
+
+    void appliesConfiguredMouseWheelMultiplier() {
+        const QString key = QStringLiteral("scroll/mouseWheelMultiplier");
+        QSettings settings;
+        const auto cleanup = qScopeGuard([&] { settings.remove(key); });
+
+        QCOMPARE(Backend().mouseWheelMultiplier(), 1.0);
+        for (const QString &invalid : {QStringLiteral("invalid"), QStringLiteral("0"),
+                                       QStringLiteral("-1"), QStringLiteral("inf")}) {
+            settings.setValue(key, invalid);
+            QCOMPARE(Backend().mouseWheelMultiplier(), 1.0);
+        }
+
+        settings.setValue(key, 2.5);
+        Backend backend;
+        QCOMPARE(backend.mouseWheelMultiplier(), 2.5);
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(QFINDTESTDATA("../src/Main.qml")));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> window(component.create());
+        QVERIFY2(window, qPrintable(component.errorString()));
+
+        QObject *scroll = window->findChild<QObject *>(QStringLiteral("editorScroll"));
+        QVERIFY(scroll);
+        QCOMPARE(scroll->property("wheelStep").toDouble(), 300.0);
+
+        auto *quickWindow = qobject_cast<QQuickWindow *>(window.get());
+        QVERIFY(quickWindow);
+        quickWindow->show();
+        QVERIFY(QTest::qWaitForWindowExposed(quickWindow));
+        QVERIFY(scroll->setProperty("contentHeight", 3000.0));
+
+        const QPointF position(quickWindow->width() / 2, quickWindow->height() / 2);
+        const auto sendScroll = [&](Qt::ScrollPhase phase, QPoint pixels) {
+            QWheelEvent event(position, quickWindow->mapToGlobal(position.toPoint()),
+                              pixels, QPoint(0, -120), Qt::NoButton,
+                              Qt::NoModifier, phase, false);
+            QCoreApplication::sendEvent(quickWindow, &event);
+        };
+
+        sendScroll(Qt::NoScrollPhase, QPoint());
+        QTRY_COMPARE(scroll->property("contentY").toDouble(), 300.0);
+
+        sendScroll(Qt::ScrollUpdate, QPoint(0, -15));
+        QCOMPARE(scroll->property("contentY").toDouble(), 315.0);
     }
 
     void banksTouchpadScrollBeforeChangingTextSize() {

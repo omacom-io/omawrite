@@ -189,6 +189,12 @@ Backend::Backend(QObject *parent) : QObject(parent) {
                                                    textZoomSteps[textZoomStepCount - 1])
                                           : 1.0;
 
+    bool multiplierOk = false;
+    const qreal multiplier = QSettings().value(QStringLiteral("scroll/mouseWheelMultiplier"), 1.0)
+        .toDouble(&multiplierOk);
+    if (multiplierOk && std::isfinite(multiplier) && multiplier > 0)
+        m_mouseWheelMultiplier = multiplier;
+
     const QString savedFont = QSettings().value(editorFontSetting).toString();
     m_editorFont = !savedFont.isEmpty() && QFontDatabase::hasFamily(savedFont)
         ? savedFont

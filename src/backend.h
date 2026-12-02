@@ -26,6 +26,7 @@ class Backend : public QObject {
     Q_PROPERTY(QString status READ status NOTIFY statusChanged)
     Q_PROPERTY(int wordCount READ wordCount NOTIFY wordCountChanged)
     Q_PROPERTY(bool darkMode READ darkMode WRITE setDarkMode NOTIFY darkModeChanged)
+    Q_PROPERTY(qreal mouseWheelMultiplier READ mouseWheelMultiplier CONSTANT)
     Q_PROPERTY(qreal textScale READ textScale NOTIFY textScaleChanged)
     Q_PROPERTY(QString themeBackground READ themeBackground NOTIFY themeColorsChanged)
     Q_PROPERTY(QString themeForeground READ themeForeground NOTIFY themeColorsChanged)
@@ -52,6 +53,7 @@ public:
     bool darkMode() const { return m_darkMode; }
     void setDarkMode(bool darkMode);
     // What the desktop asks for, times what the user asked for on top of it.
+    qreal mouseWheelMultiplier() const { return m_mouseWheelMultiplier; }
     qreal textScale() const { return m_desktopTextScale * m_textZoom; }
     void setDesktopTextScale(qreal textScale);
     QString themeBackground() const { return m_themeBackground; }
@@ -171,6 +173,7 @@ private:
     // The desktop's light/dark setting, used when the Omarchy theme names none.
     bool m_systemDarkMode = true;
     qreal m_desktopTextScale = 1.0;
+    qreal m_mouseWheelMultiplier = 1.0;
     qreal m_textZoom = 1.0;
     bool m_loading = false;
     bool m_formattingTypography = false;
