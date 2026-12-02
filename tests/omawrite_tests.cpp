@@ -3590,7 +3590,8 @@ private slots:
 
         QCOMPARE(Backend().mouseWheelMultiplier(), 1.0);
         for (const QString &invalid : {QStringLiteral("invalid"), QStringLiteral("0"),
-                                       QStringLiteral("-1"), QStringLiteral("inf")}) {
+                                       QStringLiteral("-1"), QStringLiteral("inf"),
+                                       QStringLiteral("nan")}) {
             settings.setValue(key, invalid);
             QCOMPARE(Backend().mouseWheelMultiplier(), 1.0);
         }
@@ -3607,7 +3608,6 @@ private slots:
 
         QObject *scroll = window->findChild<QObject *>(QStringLiteral("editorScroll"));
         QVERIFY(scroll);
-        QCOMPARE(scroll->property("wheelStep").toDouble(), 300.0);
 
         auto *quickWindow = qobject_cast<QQuickWindow *>(window.get());
         QVERIFY(quickWindow);
@@ -3616,18 +3616,23 @@ private slots:
         QVERIFY(scroll->setProperty("contentHeight", 3000.0));
 
         const QPointF position(quickWindow->width() / 2, quickWindow->height() / 2);
-        const auto sendScroll = [&](Qt::ScrollPhase phase, QPoint pixels) {
+        const auto sendScroll = [&](Qt::ScrollPhase phase, int angle, int pixels) {
             QWheelEvent event(position, quickWindow->mapToGlobal(position.toPoint()),
-                              pixels, QPoint(0, -120), Qt::NoButton,
+                              QPoint(0, pixels), QPoint(0, angle), Qt::NoButton,
                               Qt::NoModifier, phase, false);
             QCoreApplication::sendEvent(quickWindow, &event);
         };
 
-        sendScroll(Qt::NoScrollPhase, QPoint());
+        sendScroll(Qt::NoScrollPhase, -120, 0);
         QTRY_COMPARE(scroll->property("contentY").toDouble(), 300.0);
 
-        sendScroll(Qt::ScrollUpdate, QPoint(0, -15));
-        QCOMPARE(scroll->property("contentY").toDouble(), 315.0);
+        // Two high-resolution half-notches also cover the animation retarget.
+        sendScroll(Qt::NoScrollPhase, -60, 0);
+        sendScroll(Qt::NoScrollPhase, -60, 0);
+        QTRY_COMPARE(scroll->property("contentY").toDouble(), 600.0);
+
+        sendScroll(Qt::ScrollUpdate, -120, -15);
+        QCOMPARE(scroll->property("contentY").toDouble(), 615.0);
     }
 
     void banksTouchpadScrollBeforeChangingTextSize() {
