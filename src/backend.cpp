@@ -20,6 +20,7 @@
 #include <QScreen>
 #include <QSettings>
 #include <QStandardPaths>
+#include <QStringDecoder>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLockFile>
@@ -82,6 +83,63 @@ QColor blend(const QColor &from, const QColor &to, qreal amount) {
     return QColor::fromRgbF(from.redF() + (to.redF() - from.redF()) * amount,
                             from.greenF() + (to.greenF() - from.greenF()) * amount,
                             from.blueF() + (to.blueF() - from.blueF()) * amount);
+}
+
+struct DecodedFile {
+    QByteArray contents;
+    QString text;
+    bool savesUnchanged = false;
+};
+
+// Strips carriage returns to match QIODevice::Text (sharing the buffer when
+// none exist), decodes UTF-8 once, and reports whether saving back as plain
+// UTF-8 would preserve every byte on disk.
+DecodedFile decodeFileContents(const QByteArray &raw) {
+    const bool hasCarriageReturn = raw.contains('\r');
+    QByteArray contents = raw;
+    if (hasCarriageReturn)
+        contents.replace("\r", "");
+    QStringDecoder decoder(QStringDecoder::Utf8, QStringConverter::Flag::Stateless);
+    QString text = decoder.decode(contents);
+    const bool hasBom = raw.startsWith("\xEF\xBB\xBF");
+    return {std::move(contents), std::move(text),
+            !hasCarriageReturn && !hasBom && !decoder.hasError()};
+}
+
+enum class WordCharKind { Other, Joiner, Word, Cjk };
+
+// Characters with Script=Common whose Unicode Script_Extensions include Han,
+// Hiragana, or Katakana (e.g. U+30FC "ー" in "コーヒー"), matching PCRE2's
+// (?=[\p{L}\p{N}])[\p{Han}\p{Hiragana}\p{Katakana}].
+bool isCjkCommonLetterOrNumber(char32_t cp) {
+    return cp == 0x3006 || (cp >= 0x3031 && cp <= 0x3035) || cp == 0x303C || cp == 0x30FC
+        || (cp >= 0x3192 && cp <= 0x3195) || (cp >= 0x3220 && cp <= 0x3229)
+        || (cp >= 0x3280 && cp <= 0x3289) || cp == 0xFF70
+        || cp == 0xFF9E || cp == 0xFF9F || (cp >= 0x1D360 && cp <= 0x1D371);
+}
+
+WordCharKind classifyWordChar(char32_t cp) {
+    if (cp < 0x80) {
+        if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') || (cp >= '0' && cp <= '9'))
+            return WordCharKind::Word;
+        if (cp == '\'' || cp == '-')
+            return WordCharKind::Joiner;
+        return WordCharKind::Other;
+    }
+    if (!QChar::isLetterOrNumber(cp))
+        return WordCharKind::Other;
+    const QChar::Script script = QChar::script(cp);
+    if (script == QChar::Script_Han || script == QChar::Script_Hiragana
+            || script == QChar::Script_Katakana || isCjkCommonLetterOrNumber(cp))
+        return WordCharKind::Cjk;
+    return WordCharKind::Word;
+}
+
+char32_t decodeCodePoint(const QChar *data, qsizetype size, qsizetype &index) {
+    const char16_t unit = data[index++].unicode();
+    if (QChar::isHighSurrogate(unit) && index < size && data[index].isLowSurrogate())
+        return QChar::surrogateToUcs4(unit, data[index++].unicode());
+    return unit;
 }
 
 }
@@ -280,6 +338,8 @@ void Backend::attachDocument(QObject *textDocument) {
         return;
     }
 
+    if (m_document)
+        disconnect(m_document, &QTextDocument::contentsChange, this, nullptr);
     if (m_highlighter)
         delete m_highlighter.data();
 
@@ -289,7 +349,7 @@ void Backend::attachDocument(QObject *textDocument) {
         editor->setFlag(QQuickItem::ItemObservesViewport);
 
     m_document = quickDocument->textDocument();
-    m_lastDocumentText = m_document->toPlainText();
+    m_lastDocumentText = currentDocumentText();
     m_highlighter = new MarkdownHighlighter(m_document);
     m_highlighter->setTheme(m_darkMode, m_themeBackground, m_themeForeground, m_themeAccent,
                             m_themePanelBackground);
@@ -311,6 +371,20 @@ void Backend::openDialog() {
     emit openDialogRequested();
 }
 
+QString Backend::suggestedOpenDirectory() const {
+    if (m_fileUrl.isLocalFile()) {
+        const QString folder = QFileInfo(m_fileUrl.toLocalFile()).absolutePath();
+        if (QDir(folder).exists())
+            return folder;
+    }
+
+    const QString savedDirectory = QSettings().value(lastSaveDirectorySetting).toString();
+    if (!savedDirectory.isEmpty() && QDir(savedDirectory).exists())
+        return savedDirectory;
+
+    return QDir::homePath();
+}
+
 void Backend::open(const QUrl &url) {
     if (!url.isLocalFile()) {
         setStatus(tr("Only local files can be opened."));
@@ -325,20 +399,20 @@ void Backend::open(const QUrl &url) {
     }
 
     const QByteArray raw = file.readAll();
-    // Text mode drops carriage returns, matching how the file is compared
-    // and saved later.
-    file.setTextModeEnabled(true);
-    file.seek(0);
-    const QByteArray contents = file.readAll();
-    loadDocumentText(QString::fromUtf8(contents));
+    if (file.error() != QFileDevice::NoError) {
+        setStatus(tr("Could not open %1.").arg(targetName));
+        return;
+    }
+    const DecodedFile decoded = decodeFileContents(raw);
+    loadDocumentText(decoded.text);
     emit fileOpened(m_keepViewOnOpen, m_restoreCaret, m_restoreScroll);
     clearRecovery();
-    setKnownFileContents(contents, true);
+    setKnownFileContents(decoded.contents, decoded.text);
     m_autoSaveSuspended = false;
     setFileUrl(url);
     watchCurrentFile();
     setModified(false);
-    if (savesUnchanged(raw)) {
+    if (decoded.savesUnchanged) {
         setStatus(tr("Opened %1").arg(fileName()));
     } else {
         // Saving writes UTF-8 with plain line endings, which would change
@@ -398,7 +472,7 @@ void Backend::openOrStartFile(const QUrl &requestedUrl) {
     clearRecovery();
     // Nothing has been read, so no text counts as saved, and auto-save holds
     // off until an explicit save creates the file (see autoSave()).
-    setKnownFileContents(QByteArray(), false);
+    clearKnownFileContents();
     setFileUrl(url);
     watchCurrentFile();
     setModified(false);
@@ -420,17 +494,15 @@ void Backend::reloadFromDisk() {
 void Backend::keepExternalVersion() {
     QFile file(m_fileUrl.toLocalFile());
     if (file.open(QIODevice::ReadOnly)) {
-        const QByteArray raw = file.readAll();
-        file.setTextModeEnabled(true);
-        file.seek(0);
-        setKnownFileContents(file.readAll(), true);
+        const DecodedFile decoded = decodeFileContents(file.readAll());
+        setKnownFileContents(decoded.contents, decoded.text);
         // Keeping our text over an edited file is a deliberate choice to
         // overwrite it, so auto-save may resume, unless saving would change
         // the file's encoding or line endings. A removed file stays removed
         // until the writer saves it again.
-        m_autoSaveSuspended = !savesUnchanged(raw);
+        m_autoSaveSuspended = !decoded.savesUnchanged;
     } else {
-        setKnownFileContents(QByteArray(), false);
+        clearKnownFileContents();
     }
     setModified(true);
     scheduleRecovery();
@@ -586,8 +658,8 @@ QVariantMap Backend::emphasisSpanAt(int position, const QString &marker) const {
     if (!m_document)
         return {};
 
-    const QTextBlock block =
-        m_document->findBlock(qBound(0, position, m_document->characterCount() - 1));
+    const int clamped = qBound(0, position, m_document->characterCount() - 1);
+    const QTextBlock block = m_document->findBlock(clamped);
     if (!block.isValid() || block.userState() >= MarkdownHighlighter::InsideFence
             || block.previous().userState() >= MarkdownHighlighter::InsideFence)
         return {};
@@ -596,7 +668,7 @@ QVariantMap Backend::emphasisSpanAt(int position, const QString &marker) const {
     const Kind kind = marker == QStringLiteral("**") ? Kind::Bold
         : marker == QStringLiteral("~~")              ? Kind::Strikethrough
                                                       : Kind::Italic;
-    const int offset = position - block.position();
+    const int offset = clamped - block.position();
     const QList<MarkdownHighlighter::InlineMarkup> markup =
         MarkdownHighlighter::inlineMarkup(block.text());
     for (const auto &item : markup) {
@@ -633,8 +705,8 @@ QString Backend::linkUrlAt(int position) const {
     if (!m_document)
         return {};
 
-    const QTextBlock block =
-        m_document->findBlock(qBound(0, position, m_document->characterCount() - 1));
+    const int clamped = qBound(0, position, m_document->characterCount() - 1);
+    const QTextBlock block = m_document->findBlock(clamped);
     if (!block.isValid())
         return {};
 
@@ -643,7 +715,7 @@ QString Backend::linkUrlAt(int position) const {
             || block.previous().userState() >= MarkdownHighlighter::InsideFence)
         return {};
 
-    return MarkdownHighlighter::linkUrlAt(block.text(), position - block.position());
+    return MarkdownHighlighter::linkUrlAt(block.text(), clamped - block.position());
 }
 
 int Backend::cursorPositionStep(int position, int direction) const
@@ -723,22 +795,51 @@ void Backend::replaceRange(int start, int end, const QString &text) {
     cursor.endEditBlock();
 }
 
+// Replaces every match in one edit block, touching only the matched ranges so
+// untouched blocks keep their layout and a single undo reverts them all.
+void Backend::replaceAll(const QString &query, const QString &replacement) {
+    if (!m_document || query.isEmpty())
+        return;
+    const QList<int> matches = MarkdownHighlighter::findMatches(currentDocumentText(), query);
+    if (matches.isEmpty())
+        return;
+
+    QString normalized = replacement;
+    normalized.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+    normalized.replace(QLatin1Char('\r'), QLatin1Char('\n'));
+
+    const int queryLength = query.length();
+    const int last = m_document->characterCount() - 1;
+    QTextCursor cursor(m_document);
+    cursor.beginEditBlock();
+    for (qsizetype i = matches.size() - 1; i >= 0; --i) {
+        const int start = qBound(0, matches.at(i), last);
+        const int end = qBound(start, start + queryLength, last);
+        cursor.setPosition(start);
+        cursor.setPosition(end, QTextCursor::KeepAnchor);
+        cursor.insertText(normalized);
+    }
+    cursor.endEditBlock();
+}
+
 // A block's state says what follows its line, so a fence line itself is only
 // code on its inner side: past an opening fence's backticks or tildes, or anywhere
 // before the end of a closing one.
 bool Backend::insideFence(int position) const {
     if (!m_document)
         return false;
-    const QTextBlock block =
-        m_document->findBlock(qBound(0, position, m_document->characterCount() - 1));
+    const int clamped = qBound(0, position, m_document->characterCount() - 1);
+    const QTextBlock block = m_document->findBlock(clamped);
     if (!block.isValid())
         return false;
     const bool opensOrContinues = block.userState() >= MarkdownHighlighter::InsideFence;
     const bool afterOpening = block.previous().userState() >= MarkdownHighlighter::InsideFence;
-    const int offset = position - block.position();
+    const int offset = clamped - block.position();
     if (opensOrContinues && !afterOpening) {
-        static const QRegularExpression fenceMark(QStringLiteral("[`~]"));
-        return offset >= block.text().indexOf(fenceMark) + 3;
+        const int fence = block.userState() - MarkdownHighlighter::InsideFence;
+        const int length = fence / 2 + 3;
+        const QChar marker = fence % 2 ? QLatin1Char('~') : QLatin1Char('`');
+        return offset >= block.text().indexOf(marker) + length;
     }
     if (afterOpening && !opensOrContinues)
         return offset < block.text().length();
@@ -747,10 +848,12 @@ bool Backend::insideFence(int position) const {
 
 QVariantMap Backend::windowGeometry() const {
     QSettings settings;
+    const int width = settings.value(QStringLiteral("window/width"), 1280).toInt();
+    const int height = settings.value(QStringLiteral("window/height"), 820).toInt();
     return {{QStringLiteral("x"), settings.value(QStringLiteral("window/x"), -1)},
             {QStringLiteral("y"), settings.value(QStringLiteral("window/y"), -1)},
-            {QStringLiteral("width"), settings.value(QStringLiteral("window/width"), 1280)},
-            {QStringLiteral("height"), settings.value(QStringLiteral("window/height"), 820)},
+            {QStringLiteral("width"), width > 0 ? width : 1280},
+            {QStringLiteral("height"), height > 0 ? height : 820},
             {QStringLiteral("maximized"), settings.value(QStringLiteral("window/maximized"), false)}};
 }
 
@@ -826,6 +929,8 @@ void Backend::loadDocumentText(const QString &text) {
 
     // Inserting under the line height already set styles the text once, where
     // setPlainText and a typography pass after it would restyle it twice.
+    if (m_highlighter)
+        m_highlighter->clearCurrentMatch();
     m_loading = true;
     const bool undoEnabled = m_document->isUndoRedoEnabled();
     m_document->setUndoRedoEnabled(false);
@@ -888,7 +993,8 @@ void Backend::saveTo(const QUrl &url) {
         return;
     }
 
-    const QByteArray contents = currentDocumentText().toUtf8();
+    const QString text = currentDocumentText();
+    const QByteArray contents = text.toUtf8();
     file.write(contents);
 
     // QSaveFile commits by replacing the target. Stop watching the old inode
@@ -904,7 +1010,7 @@ void Backend::saveTo(const QUrl &url) {
         return;
     }
 
-    setKnownFileContents(contents, true);
+    setKnownFileContents(contents, text);
     m_autoSaveSuspended = false;
     m_autoSaveTimer.stop();
     setFileUrl(url);
@@ -982,23 +1088,21 @@ void Backend::reportExternalChange(bool deleted) {
     // Whatever is on disk now, it is not what we last read, so the baseline is
     // unknown until the writer picks a version. A deletion counts: the old
     // text is not saved anywhere either.
-    setKnownFileContents(QByteArray(), false);
+    clearKnownFileContents();
     suspendAutoSave();
     emit externalChangeDetected(deleted, m_modified);
 }
 
-// Saving writes UTF-8 with plain line endings; anything else on disk would be
-// rewritten by it.
-bool Backend::savesUnchanged(const QByteArray &raw) {
-    return !raw.contains('\r') && QString::fromUtf8(raw).toUtf8() == raw;
+void Backend::setKnownFileContents(const QByteArray &contents, const QString &text) {
+    m_lastKnownFileContents = contents;
+    m_hasKnownFileContents = true;
+    m_lastKnownFileText = text;
 }
 
-void Backend::setKnownFileContents(const QByteArray &contents, bool known) {
-    m_lastKnownFileContents = contents;
-    m_hasKnownFileContents = known;
-    // Every caller reads in text mode or writes plain line endings, so there
-    // are no carriage returns to strip.
-    m_lastKnownFileText = known ? QString::fromUtf8(contents) : QString();
+void Backend::clearKnownFileContents() {
+    m_lastKnownFileContents.clear();
+    m_hasKnownFileContents = false;
+    m_lastKnownFileText.clear();
 }
 
 void Backend::writeRecovery() {
@@ -1032,9 +1136,10 @@ void Backend::restoreRecovery() {
     const QUrl recoveredUrl(recovery.value(QStringLiteral("fileUrl")).toString());
     QFile diskFile(recoveredUrl.toLocalFile());
     if (recoveredUrl.isLocalFile() && diskFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
-        setKnownFileContents(diskFile.readAll(), true);
+        const QByteArray contents = diskFile.readAll();
+        setKnownFileContents(contents, QString::fromUtf8(contents));
     } else {
-        setKnownFileContents(QByteArray(), false);
+        clearKnownFileContents();
     }
     setFileUrl(recoveredUrl);
     // The file may have moved on since this draft was written, and the draft
@@ -1264,31 +1369,40 @@ QString Backend::currentDocumentText() const {
 }
 
 int Backend::countWords(const QString &text) {
-    // Only letters and numbers: PCRE2 reads \p{Han} as Script_Extensions, which
-    // puts 。 、 「 and the CJK radicals in Han and would count each as a word.
-    // One per thread, as loading a file counts here while a worker may too.
-    thread_local const QRegularExpression cjkRe(
-        QStringLiteral("(?=[\\p{L}\\p{N}])[\\p{Han}\\p{Hiragana}\\p{Katakana}]"));
-    thread_local const QRegularExpression wordRe(
-        QStringLiteral("[\\p{L}\\p{N}]+(?:['-][\\p{L}\\p{N}]+)*"));
-
-    // Count unspaced Han and kana characters individually, then replace them
-    // so they remain boundaries between surrounding space-delimited words.
+    const QChar *data = text.constData();
+    const qsizetype size = text.size();
     int count = 0;
+    bool inWord = false;
+    bool pendingJoiner = false;
 
-    QRegularExpressionMatchIterator cjkIt = cjkRe.globalMatch(text);
-    while (cjkIt.hasNext()) {
-        cjkIt.next();
-        ++count;
-    }
-
-    QString nonCjkText = text;
-    nonCjkText.replace(cjkRe, QStringLiteral(" "));
-
-    QRegularExpressionMatchIterator it = wordRe.globalMatch(nonCjkText);
-    while (it.hasNext()) {
-        it.next();
-        ++count;
+    // Count unspaced Han and kana characters individually, acting as boundaries
+    // between surrounding space-delimited words, in a single allocation-free pass.
+    for (qsizetype i = 0; i < size;) {
+        switch (classifyWordChar(decodeCodePoint(data, size, i))) {
+        case WordCharKind::Word:
+            if (!inWord)
+                ++count;
+            inWord = true;
+            pendingJoiner = false;
+            break;
+        case WordCharKind::Joiner:
+            if (inWord && !pendingJoiner) {
+                pendingJoiner = true;
+            } else {
+                inWord = false;
+                pendingJoiner = false;
+            }
+            break;
+        case WordCharKind::Cjk:
+            ++count;
+            inWord = false;
+            pendingJoiner = false;
+            break;
+        case WordCharKind::Other:
+            inWord = false;
+            pendingJoiner = false;
+            break;
+        }
     }
     return count;
 }

@@ -24,12 +24,79 @@
 
 #include "backend.h"
 #include "markdownhighlighter.h"
+#include "portalfilepicker.h"
 #include "translator.h"
 
+#include <QDBusConnection>
+#include <QDBusMessage>
+#include <QDBusObjectPath>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QProcess>
 #include <QRegularExpression>
 #include <QSet>
+
+class FakePortalRequest : public QObject {
+    Q_OBJECT
+    Q_CLASSINFO("D-Bus Interface", "org.freedesktop.portal.Request")
+
+public:
+    bool closed = false;
+
+public slots:
+    void Close() { closed = true; }
+};
+
+class FakePortalChooser : public QObject {
+    Q_OBJECT
+    Q_CLASSINFO("D-Bus Interface", "org.freedesktop.portal.FileChooser")
+
+public:
+    FakePortalChooser(QDBusConnection bus, QString clientService, FakePortalRequest *request)
+        : m_bus(std::move(bus)), m_clientService(std::move(clientService)), m_request(request) {}
+
+    QString lastMethod;
+    QString lastTitle;
+    QVariantMap lastOptions;
+    QString lastRequestPath;
+
+    void respond(uint code, const QVariantMap &results = {}) {
+        QDBusMessage signal = QDBusMessage::createSignal(
+            lastRequestPath, QStringLiteral("org.freedesktop.portal.Request"),
+            QStringLiteral("Response"));
+        signal << code << results;
+        m_bus.send(signal);
+    }
+
+public slots:
+    QDBusObjectPath OpenFile(const QString &, const QString &title, const QVariantMap &options) {
+        return handleCall(QStringLiteral("OpenFile"), title, options);
+    }
+
+    QDBusObjectPath SaveFile(const QString &, const QString &title, const QVariantMap &options) {
+        return handleCall(QStringLiteral("SaveFile"), title, options);
+    }
+
+private:
+    QDBusObjectPath handleCall(const QString &method, const QString &title,
+                               const QVariantMap &options) {
+        lastMethod = method;
+        lastTitle = title;
+        lastOptions = options;
+        if (!lastRequestPath.isEmpty())
+            m_bus.unregisterObject(lastRequestPath);
+        QString sender = m_clientService.mid(1);
+        sender.replace(QLatin1Char('.'), QLatin1Char('_'));
+        lastRequestPath = QStringLiteral("/org/freedesktop/portal/desktop/request/%1/%2")
+                              .arg(sender, options.value(QStringLiteral("handle_token")).toString());
+        m_bus.registerObject(lastRequestPath, m_request, QDBusConnection::ExportAllSlots);
+        return QDBusObjectPath(lastRequestPath);
+    }
+
+    QDBusConnection m_bus;
+    QString m_clientService;
+    FakePortalRequest *m_request;
+};
 
 // Wraps the active platform theme and swaps the keys for the next and
 // previous character, as a theme like KDE Plasma's or qt6ct may change them.
@@ -289,6 +356,10 @@ private slots:
         QCOMPARE(Backend::countWords(QStringLiteral("か\u3099")), 1); // が, decomposed
         QCOMPARE(Backend::countWords(QStringLiteral("𠀀𠀁 foo")), 3);
         QCOMPARE(Backend::countWords(QStringLiteral("안녕하세요 세계")), 2);
+        QCOMPARE(Backend::countWords(QStringLiteral("foo--bar foo- -bar a'-b")), 6);
+        QCOMPARE(Backend::countWords(QStringLiteral("foo-中bar")), 3);
+        QCOMPARE(Backend::countWords(QStringLiteral("ｺｰﾋｰ")), 4);
+        QCOMPARE(Backend::countWords(QStringLiteral("〆〼")), 2);
         QCOMPARE(Backend::countWords(QString()), 0);
     }
 
@@ -784,6 +855,149 @@ private slots:
         editor->setProperty("text", QStringLiteral("foo a\u00a0b foo"));
         QMetaObject::invokeMethod(replaceAllButton, "clicked");
         QCOMPARE(backend.documentText(), QStringLiteral("x a\u00a0b x"));
+
+        // Replace All normalizes CRLF in the replacement, handles multiple
+        // blocks and diacritic-insensitive matches, and undoes in one step.
+        editor->setProperty("text", QStringLiteral("Țară\nmiddle\ntara"));
+        searchField->setProperty("text", QStringLiteral("tara"));
+        replaceField->setProperty("text", QStringLiteral("line1\r\nline2"));
+        QMetaObject::invokeMethod(replaceAllButton, "clicked");
+        QCOMPARE(editor->property("text").toString(),
+                 QStringLiteral("line1\nline2\nmiddle\nline1\nline2"));
+        QMetaObject::invokeMethod(editor, "undo");
+        QCOMPARE(editor->property("text").toString(), QStringLiteral("Țară\nmiddle\ntara"));
+
+        // Advancing past a replacement uses its normalized length, so a match
+        // immediately after a CRLF replacement is not skipped.
+        editor->setProperty("text", QStringLiteral("foofoo"));
+        searchField->setProperty("text", QStringLiteral("foo"));
+        replaceField->setProperty("text", QStringLiteral("a\r\nb"));
+        QMetaObject::invokeMethod(replaceButton, "clicked");
+        QCOMPARE(editor->property("text").toString(), QStringLiteral("a\nbfoo"));
+        QCOMPARE(window->property("searchMatchIndex").toInt(), 0);
+        QCOMPARE(editor->property("selectedText").toString(), QStringLiteral("foo"));
+    }
+
+    void refreshesSearchMatchesWhenOpeningAFile() {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QString firstPath = directory.filePath(QStringLiteral("first.md"));
+        const QString secondPath = directory.filePath(QStringLiteral("second.md"));
+        const QString emptyMatchPath = directory.filePath(QStringLiteral("none.md"));
+        writeFile(firstPath, "foo bar foo");
+        writeFile(secondPath, "012345 foo end");
+        writeFile(emptyMatchPath, "nothing matches here");
+
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+
+        Backend backend;
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> object(component.create());
+        auto *window = qobject_cast<QQuickWindow *>(object.data());
+        QVERIFY(window);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        QObject *editor = window->findChild<QObject *>(QStringLiteral("sourceEditor"));
+        QObject *searchField = window->findChild<QObject *>(QStringLiteral("searchField"));
+        QObject *replaceField = window->findChild<QObject *>(QStringLiteral("replaceField"));
+        QObject *replaceAllButton = window->findChild<QObject *>(QStringLiteral("replaceAllButton"));
+        QVERIFY(editor && searchField && replaceField && replaceAllButton);
+
+        backend.open(QUrl::fromLocalFile(firstPath));
+        QTest::keyClick(window, Qt::Key_H, Qt::ControlModifier);
+        searchField->setProperty("text", QStringLiteral("foo"));
+        QMetaObject::invokeMethod(window, "flushSearch");
+        QCOMPARE(window->property("searchMatches").toList(), QVariantList({0, 8}));
+
+        // Opening another file while Find & Replace is open must refresh the
+        // match offsets instead of acting on the previous file's positions.
+        backend.open(QUrl::fromLocalFile(secondPath));
+        QCOMPARE(window->property("searchMatches").toList(), QVariantList({7}));
+        QCOMPARE(window->property("searchMatchIndex").toInt(), 0);
+        replaceField->setProperty("text", QStringLiteral("baz"));
+        QMetaObject::invokeMethod(replaceAllButton, "clicked");
+        QCOMPARE(editor->property("text").toString(), QStringLiteral("012345 baz end"));
+
+        // A file with no matches clears the stale match list and index.
+        backend.open(QUrl::fromLocalFile(emptyMatchPath));
+        QVERIFY(window->property("searchMatches").toList().isEmpty());
+        QCOMPARE(window->property("searchMatchIndex").toInt(), -1);
+
+        // Opening a file whose match happens to sit at the previous file's
+        // current-match offset does not leave that block painted as current.
+        const QString offsetA = directory.filePath(QStringLiteral("offset-a.md"));
+        const QString offsetB = directory.filePath(QStringLiteral("offset-b.md"));
+        writeFile(offsetA, "0123456789\nfoo");
+        writeFile(offsetB, "foo\n012345\nfoo\nbar");
+        backend.open(QUrl::fromLocalFile(offsetA));
+        QCOMPARE(window->property("searchMatches").toList(), QVariantList({11}));
+        backend.open(QUrl::fromLocalFile(offsetB));
+        QCOMPARE(window->property("searchMatches").toList(), QVariantList({0, 11}));
+        QCOMPARE(window->property("searchMatchIndex").toInt(), 0);
+        auto *quickDocument = qobject_cast<QQuickTextDocument *>(
+            editor->property("textDocument").value<QObject *>());
+        QVERIFY(quickDocument);
+        QTextDocument *document = quickDocument->textDocument();
+        const auto matchBackground = [document](int blockNumber) {
+            const QTextBlock block = document->findBlockByNumber(blockNumber);
+            for (const QTextLayout::FormatRange &range : block.layout()->formats()) {
+                if (range.start == 0 && range.format.hasProperty(QTextFormat::BackgroundBrush))
+                    return range.format.background().color();
+            }
+            return QColor();
+        };
+        QVERIFY(matchBackground(0).isValid());
+        QVERIFY(matchBackground(2).isValid());
+        QVERIFY(matchBackground(0) != matchBackground(2));
+    }
+
+    void preservesFormattingUnderSearchHighlight() {
+        const auto formatsWithSearch = [](const QString &text, const QString &query) {
+            QTextDocument document;
+            document.setPlainText(text);
+            MarkdownHighlighter highlighter(&document);
+            highlighter.setTheme(true, "#101010", "#eeeeee", "#5584aa", "#23372b");
+            highlighter.setSearch(query, 0);
+            QList<QTextCharFormat> formats(text.length());
+            for (const auto &range : document.firstBlock().layout()->formats()) {
+                for (int i = range.start; i < range.start + range.length; ++i)
+                    formats[i] = range.format;
+            }
+            return formats;
+        };
+
+        // Starting a match on a hidden marker must not make the matched word
+        // inherit the 1pt hidden-marker format.
+        const auto boldFormats = formatsWithSearch(QStringLiteral("**bold**"), QStringLiteral("**bold**"));
+        QCOMPARE(boldFormats.at(0).fontPointSize(), 1.0);
+        QCOMPARE(boldFormats.at(2).fontWeight(), int(QFont::Bold));
+        QVERIFY(boldFormats.at(2).fontPointSize() != 1.0);
+        QVERIFY(boldFormats.at(2).hasProperty(QTextFormat::BackgroundBrush));
+
+        // Crossing a heading marker boundary keeps the heading bold.
+        const auto headingFormats = formatsWithSearch(QStringLiteral("# Heading"), QStringLiteral("# He"));
+        QVERIFY(headingFormats.at(0).fontWeight() != QFont::Bold);
+        QCOMPARE(headingFormats.at(2).fontWeight(), int(QFont::Bold));
+        QVERIFY(headingFormats.at(2).hasProperty(QTextFormat::BackgroundBrush));
+
+        // Crossing from plain text into italic keeps the italic style and
+        // leaves the hidden marker hidden.
+        const auto mixedFormats = formatsWithSearch(QStringLiteral("a *it*"), QStringLiteral("a *it"));
+        QCOMPARE(mixedFormats.at(2).fontPointSize(), 1.0);
+        QVERIFY(mixedFormats.at(3).fontItalic());
+        QVERIFY(mixedFormats.at(3).hasProperty(QTextFormat::BackgroundBrush));
+    }
+
+    void handlesDetachedDocumentInHighlighter() {
+        QTextDocument document;
+        MarkdownHighlighter highlighter(&document);
+        highlighter.setDocument(nullptr);
+        highlighter.setCaret(5);
+        highlighter.setSearch(QStringLiteral("test"), 0);
     }
 
     void countsWordsAfterEditsWithoutBlocking() {
@@ -1601,6 +1815,25 @@ private slots:
         QVERIFY(document.firstBlock().layout()->formats().constFirst().format.fontPointSize() != 1.0);
         highlighter.setCaret(7);
         QCOMPARE(document.firstBlock().layout()->formats().constFirst().format.fontPointSize(), 1.0);
+
+        // Moving across two spans on the same line toggles each span's markers.
+        QTextDocument multi;
+        multi.setPlainText(QStringLiteral("**a** **b**"));
+        MarkdownHighlighter multiHighlighter(&multi);
+        multiHighlighter.rehighlight();
+        const auto pointSizeAt = [&multi](int index) {
+            for (const auto &range : multi.firstBlock().layout()->formats()) {
+                if (index >= range.start && index < range.start + range.length)
+                    return range.format.fontPointSize();
+            }
+            return qreal(-1);
+        };
+        multiHighlighter.setCaret(2);
+        QVERIFY(pointSizeAt(0) != 1.0);
+        QCOMPARE(pointSizeAt(6), 1.0);
+        multiHighlighter.setCaret(8);
+        QCOMPARE(pointSizeAt(0), 1.0);
+        QVERIFY(pointSizeAt(6) != 1.0);
     }
 
     void takesTheCodePanelFromTheTheme() {
@@ -2301,6 +2534,195 @@ private slots:
         QCOMPARE(openDialogSpy.count(), 1);
     }
 
+    void portalFilePickerOpensSavesAndClosesOnDestroy() {
+        if (QStandardPaths::findExecutable(QStringLiteral("dbus-daemon")).isEmpty())
+            QSKIP("needs dbus-daemon for a private bus");
+
+        QProcess daemon;
+        daemon.start(QStringLiteral("dbus-daemon"),
+                     {QStringLiteral("--session"), QStringLiteral("--print-address"),
+                      QStringLiteral("--nofork")});
+        QVERIFY(daemon.waitForReadyRead(5000));
+        const QString address = QString::fromUtf8(daemon.readLine()).trimmed();
+        QDBusConnection serviceBus =
+            QDBusConnection::connectToBus(address, QStringLiteral("omawrite-portal-service"));
+        QDBusConnection clientBus =
+            QDBusConnection::connectToBus(address, QStringLiteral("omawrite-portal-client"));
+        const auto cleanup = qScopeGuard([&] {
+            QDBusConnection::disconnectFromBus(QStringLiteral("omawrite-portal-client"));
+            QDBusConnection::disconnectFromBus(QStringLiteral("omawrite-portal-service"));
+            daemon.kill();
+            daemon.waitForFinished();
+        });
+        QVERIFY(serviceBus.isConnected() && clientBus.isConnected());
+        QVERIFY(serviceBus.registerService(QStringLiteral("org.freedesktop.portal.Desktop")));
+
+        FakePortalRequest request;
+        FakePortalChooser chooser(serviceBus, clientBus.baseService(), &request);
+        QVERIFY(serviceBus.registerObject(QStringLiteral("/org/freedesktop/portal/desktop"),
+                                          &chooser, QDBusConnection::ExportAllSlots));
+
+        const QByteArray expectedHome = QDir::homePath().toUtf8() + '\0';
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString chosenOpen = dir.filePath(QStringLiteral("opened.md"));
+        const QString chosenSave = dir.filePath(QStringLiteral("saved.md"));
+
+        {
+            PortalFilePicker picker(nullptr, clientBus);
+            QSignalSpy openSpy(&picker, &PortalFilePicker::openSelected);
+            QSignalSpy saveSpy(&picker, &PortalFilePicker::saveSelected);
+            QSignalSpy cancelSpy(&picker, &PortalFilePicker::cancelled);
+            QSignalSpy failSpy(&picker, &PortalFilePicker::failed);
+
+            // Empty folder falls back to $HOME and passes modal/single/filters.
+            picker.openFile(QString());
+            QTRY_COMPARE(chooser.lastMethod, QStringLiteral("OpenFile"));
+            QCOMPARE(chooser.lastTitle, QStringLiteral("Open File"));
+            QCOMPARE(chooser.lastOptions.value(QStringLiteral("current_folder")).toByteArray(),
+                     expectedHome);
+            QCOMPARE(chooser.lastOptions.value(QStringLiteral("modal")).toBool(), true);
+            QCOMPARE(chooser.lastOptions.value(QStringLiteral("multiple")).toBool(), false);
+            QVERIFY(chooser.lastOptions.contains(QStringLiteral("filters")));
+            QVERIFY(chooser.lastOptions.contains(QStringLiteral("current_filter")));
+            chooser.respond(0, {{QStringLiteral("uris"),
+                                 QStringList{QUrl::fromLocalFile(chosenOpen).toString()}}});
+            QTRY_COMPARE(openSpy.count(), 1);
+            QCOMPARE(openSpy.first().first().toUrl(), QUrl::fromLocalFile(chosenOpen));
+
+            // Cancelling an open emits cancelled(false) without selecting a file.
+            chooser.lastMethod.clear();
+            picker.openFile(dir.path());
+            QTRY_COMPARE(chooser.lastMethod, QStringLiteral("OpenFile"));
+            QCOMPARE(chooser.lastOptions.value(QStringLiteral("current_folder")).toByteArray(),
+                     dir.path().toUtf8() + '\0');
+            chooser.respond(1);
+            QTRY_COMPARE(cancelSpy.count(), 1);
+            QCOMPARE(cancelSpy.last().first().toBool(), false);
+            QCOMPARE(openSpy.count(), 1);
+
+            // An empty URI list on success also counts as cancellation.
+            chooser.lastMethod.clear();
+            picker.openFile(dir.path());
+            QTRY_COMPARE(chooser.lastMethod, QStringLiteral("OpenFile"));
+            chooser.respond(0);
+            QTRY_COMPARE(cancelSpy.count(), 2);
+            QCOMPARE(cancelSpy.last().first().toBool(), false);
+
+            // Save passes current_folder and current_name (with $HOME fallback for missing folders).
+            chooser.lastMethod.clear();
+            picker.saveFile(QUrl::fromLocalFile(dir.filePath(QStringLiteral("missing/draft.md"))));
+            QTRY_COMPARE(chooser.lastMethod, QStringLiteral("SaveFile"));
+            QCOMPARE(chooser.lastTitle, QStringLiteral("Save File"));
+            QCOMPARE(chooser.lastOptions.value(QStringLiteral("current_folder")).toByteArray(),
+                     expectedHome);
+            QCOMPARE(chooser.lastOptions.value(QStringLiteral("current_name")).toString(),
+                     QStringLiteral("draft.md"));
+            chooser.respond(0, {{QStringLiteral("uris"),
+                                 QStringList{QUrl::fromLocalFile(chosenSave).toString()}}});
+            QTRY_COMPARE(saveSpy.count(), 1);
+            QCOMPARE(saveSpy.first().first().toUrl(), QUrl::fromLocalFile(chosenSave));
+
+            // Replacing a pending save with another save closes the old one without cancelling.
+            chooser.lastMethod.clear();
+            request.closed = false;
+            picker.saveFile(QUrl::fromLocalFile(chosenSave));
+            QTRY_COMPARE(chooser.lastMethod, QStringLiteral("SaveFile"));
+            QCOMPARE(chooser.lastOptions.value(QStringLiteral("current_folder")).toByteArray(),
+                     dir.path().toUtf8() + '\0');
+
+            chooser.lastMethod.clear();
+            picker.saveFile(QUrl::fromLocalFile(chosenSave));
+            QCOMPARE(cancelSpy.count(), 2);
+            QTRY_VERIFY(request.closed);
+            QTRY_COMPARE(chooser.lastMethod, QStringLiteral("SaveFile"));
+
+            // Replacing a pending save with an open closes it and emits cancelled(true).
+            chooser.lastMethod.clear();
+            request.closed = false;
+            picker.openFile(dir.path());
+            QCOMPARE(cancelSpy.count(), 3);
+            QCOMPARE(cancelSpy.last().first().toBool(), true);
+            QTRY_VERIFY(request.closed);
+            QTRY_COMPARE(chooser.lastMethod, QStringLiteral("OpenFile"));
+            chooser.respond(1);
+            QTRY_COMPARE(cancelSpy.count(), 4);
+            QCOMPARE(cancelSpy.last().first().toBool(), false);
+
+            // Missing portal object emits failed(..., true) for a save without cancelled().
+            serviceBus.unregisterObject(QStringLiteral("/org/freedesktop/portal/desktop"));
+            picker.saveFile(QUrl::fromLocalFile(chosenSave));
+            QTRY_COMPARE(failSpy.count(), 1);
+            QCOMPARE(failSpy.last().at(0).toString(),
+                     QStringLiteral("The desktop's file chooser (xdg-desktop-portal) is not available."));
+            QCOMPARE(failSpy.last().at(1).toBool(), true);
+            QCOMPARE(cancelSpy.count(), 4);
+
+            // Re-register and leave a save request pending so destruction must close it.
+            QVERIFY(serviceBus.registerObject(QStringLiteral("/org/freedesktop/portal/desktop"),
+                                              &chooser, QDBusConnection::ExportAllSlots));
+            chooser.lastMethod.clear();
+            request.closed = false;
+            picker.saveFile(QUrl::fromLocalFile(chosenSave));
+            QTRY_COMPARE(chooser.lastMethod, QStringLiteral("SaveFile"));
+        }
+        QTRY_VERIFY(request.closed);
+    }
+
+    void wiresPortalFilePickerSignalsInMainWindow() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString openPath = dir.filePath(QStringLiteral("note.md"));
+        const QString savePath = dir.filePath(QStringLiteral("out.md"));
+        writeFile(openPath, "from portal");
+
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+
+        Backend backend;
+        PortalFilePicker filePicker(nullptr, QDBusConnection(QStringLiteral("disconnected-test")));
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        engine.rootContext()->setContextProperty(QStringLiteral("filePicker"), &filePicker);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> window(component.create());
+        QVERIFY2(window, qPrintable(component.errorString()));
+
+        // Selecting a file to open loads it and sets suggestedOpenDirectory.
+        emit filePicker.openSelected(QUrl::fromLocalFile(openPath));
+        QCOMPARE(backend.documentText(), QStringLiteral("from portal"));
+        QCOMPARE(backend.suggestedOpenDirectory(), dir.path());
+
+        // Selecting a file to save writes it.
+        emit filePicker.saveSelected(QUrl::fromLocalFile(savePath));
+        QCOMPARE(readFile(savePath), QByteArray("from portal"));
+
+        // Cancelling or failing an open leaves pending save state untouched.
+        window->setProperty("pendingAction", QStringLiteral("close"));
+        window->setProperty("awaitingPendingSave", true);
+        emit filePicker.cancelled(false);
+        QCOMPARE(window->property("pendingAction").toString(), QStringLiteral("close"));
+        QVERIFY(window->property("awaitingPendingSave").toBool());
+
+        emit filePicker.failed(QStringLiteral("open failed"), false);
+        QCOMPARE(window->property("pendingAction").toString(), QStringLiteral("close"));
+        QVERIFY(window->property("awaitingPendingSave").toBool());
+        QCOMPARE(backend.status(), QStringLiteral("open failed"));
+
+        // Cancelling or failing a save clears pending close/open state and reports errors.
+        emit filePicker.cancelled(true);
+        QCOMPARE(window->property("pendingAction").toString(), QString());
+        QVERIFY(!window->property("awaitingPendingSave").toBool());
+
+        window->setProperty("pendingAction", QStringLiteral("close"));
+        window->setProperty("awaitingPendingSave", true);
+        emit filePicker.failed(QStringLiteral("portal unavailable"), true);
+        QCOMPARE(window->property("pendingAction").toString(), QString());
+        QVERIFY(!window->property("awaitingPendingSave").toBool());
+        QCOMPARE(backend.status(), QStringLiteral("portal unavailable"));
+    }
+
     void copiesRenderedHtml() {
         const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
         QVERIFY(!mainQmlPath.isEmpty());
@@ -2440,12 +2862,95 @@ private slots:
         returnKey();
         QCOMPARE(text(), QStringLiteral("- item\n\n"));
 
+        // Selecting an item's text right-to-left and pressing Return removes
+        // the selection along with the now-empty marker.
+        load(QStringLiteral("- item"), 6);
+        QMetaObject::invokeMethod(editor, "moveCursorSelection", Q_ARG(int, 2));
+        returnKey();
+        QCOMPARE(text(), QStringLiteral("\n"));
+
+        // Selecting across lines from a list item acts on the selection's
+        // start rather than the caret's line: emptying it leaves the list,
+        // while keeping text continues it.
+        load(QStringLiteral("- item\nsecond"), 2);
+        QMetaObject::invokeMethod(editor, "moveCursorSelection", Q_ARG(int, 13));
+        returnKey();
+        QCOMPARE(text(), QStringLiteral("\n"));
+        load(QStringLiteral("- item\nsecond"), 4);
+        QMetaObject::invokeMethod(editor, "moveCursorSelection", Q_ARG(int, 13));
+        returnKey();
+        QCOMPARE(text(), QStringLiteral("- it\n- "));
+
         // Inside a code fence every line is its own, blank ones included.
         load(QStringLiteral("```\ncode\n```"), 8);
         returnKey();
         QCOMPARE(text(), QStringLiteral("```\ncode\n\n```"));
         returnKey();
         QCOMPARE(text(), QStringLiteral("```\ncode\n\n\n```"));
+
+        // A four-backtick opening fence is only inside code past all four
+        // backticks, not after the third.
+        load(QStringLiteral("````md\ncode\n````"), 0);
+        QVERIFY(!backend.insideFence(3));
+        QVERIFY(backend.insideFence(4));
+        // Out-of-range positions clamp to the document bounds cleanly.
+        QVERIFY(!backend.insideFence(-5));
+        QVERIFY(!backend.insideFence(999));
+        QVERIFY(backend.emphasisSpanAt(-5, QStringLiteral("**")).isEmpty());
+        QVERIFY(backend.linkUrlAt(999).isEmpty());
+    }
+
+    void fallsBackFromNonPositiveWindowGeometry() {
+        QSettings settings;
+        settings.setValue(QStringLiteral("window/width"), 0);
+        settings.setValue(QStringLiteral("window/height"), -10);
+        const auto cleanup = qScopeGuard([&settings] {
+            settings.remove(QStringLiteral("window/width"));
+            settings.remove(QStringLiteral("window/height"));
+        });
+
+        Backend backend;
+        const QVariantMap geometry = backend.windowGeometry();
+        QCOMPARE(geometry.value(QStringLiteral("width")).toInt(), 1280);
+        QCOMPARE(geometry.value(QStringLiteral("height")).toInt(), 820);
+    }
+
+    void keepsWindowedGeometryWhenClosedFromFullscreen() {
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+
+        QSettings settings;
+        const auto cleanup = qScopeGuard([&settings] {
+            settings.remove(QStringLiteral("window/x"));
+            settings.remove(QStringLiteral("window/y"));
+            settings.remove(QStringLiteral("window/width"));
+            settings.remove(QStringLiteral("window/height"));
+            settings.remove(QStringLiteral("window/maximized"));
+        });
+
+        Backend backend;
+        backend.saveWindowGeometry(50, 60, 900, 650, false);
+
+        {
+            QQmlEngine engine;
+            engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+            QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+            QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+            QScopedPointer<QObject> object(component.create());
+            auto *window = qobject_cast<QQuickWindow *>(object.data());
+            QVERIFY(window);
+            window->setVisibility(QWindow::FullScreen);
+            window->resize(1920, 1080);
+            // Closing a window hides it before destruction; visibility is
+            // Hidden by the time Component.onDestruction runs.
+            window->hide();
+            QCOMPARE(window->visibility(), QWindow::Hidden);
+        }
+
+        const QVariantMap saved = backend.windowGeometry();
+        QCOMPARE(saved.value(QStringLiteral("width")).toInt(), 900);
+        QCOMPARE(saved.value(QStringLiteral("height")).toInt(), 650);
+        QCOMPARE(saved.value(QStringLiteral("maximized")).toBool(), false);
     }
 
     void nestsListItemsOnTab() {
@@ -3555,7 +4060,8 @@ private slots:
         QTemporaryDir directory;
         QVERIFY(directory.isValid());
         const QList<QByteArray> originals{QByteArray("one\r\ntwo\r\n"),
-                                          QByteArray("caf\xe9\n")};
+                                          QByteArray("caf\xe9\n"),
+                                          QByteArray("\xEF\xBB\xBFhello\n")};
         for (const QByteArray &original : originals) {
             const QString path = directory.filePath(QStringLiteral("kept.md"));
             writeFile(path, original);

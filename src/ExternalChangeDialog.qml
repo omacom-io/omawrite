@@ -7,6 +7,7 @@ Dialog {
     property bool deleted: false
     property bool locallyModified: false
     property bool darkMode: true
+    property color pageColor: darkMode ? "#101010" : "#f4f4f4"
     property color textColor: darkMode ? "#d0d0d0" : "#42464c"
     property color strongTextColor: darkMode ? "#eeeeee" : "#222324"
     property color activeButtonColor: "#428bca"
@@ -41,6 +42,10 @@ Dialog {
     onClosed: {
         if (!decided && deleted)
             keepRequested();
+    }
+
+    Overlay.modal: Rectangle {
+        color: Qt.rgba(root.pageColor.r, root.pageColor.g, root.pageColor.b, 0.8)
     }
 
     background: Rectangle {

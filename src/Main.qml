@@ -1,7 +1,6 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Controls.Material
-import QtQuick.Dialogs as Dialogs
 import QtQuick.Layouts
 import QtQuick.Window
 import "EditorMutations.js" as EditorMutations
@@ -41,12 +40,19 @@ ApplicationWindow {
     property bool closeConfirmed: false
     property bool searchOpen: false
     property bool searchUpdating: false
+    property bool searchReplacing: false
     property var searchMatches: []
     property int searchMatchIndex: -1
     property url pendingOpenUrl
     property string pendingAction: ""
     property bool replaceOpen: false
     property bool awaitingPendingSave: false
+    property int lastWindowVisibility: Window.Windowed
+
+    onVisibilityChanged: {
+        if (visibility !== Window.Hidden && visibility !== Window.Minimized)
+            lastWindowVisibility = visibility;
+    }
 
     Material.theme: darkMode ? Material.Dark : Material.Light
     Material.accent: backend.themeAccent
@@ -301,12 +307,13 @@ ApplicationWindow {
         target: backend
 
         function onOpenDialogRequested() {
-            openFileDialog.open();
+            if (typeof filePicker !== "undefined" && filePicker)
+                filePicker.openFile(backend.suggestedOpenDirectory());
         }
 
         function onSaveDialogRequested(suggestedUrl) {
-            saveFileDialog.selectedFile = suggestedUrl;
-            saveFileDialog.open();
+            if (typeof filePicker !== "undefined" && filePicker)
+                filePicker.saveFile(suggestedUrl);
         }
 
         function onSaveSucceeded() {
@@ -338,6 +345,10 @@ ApplicationWindow {
                 } else {
                     editorFlick.scrollTo(0);
                 }
+                if (win.searchOpen) {
+                    win.searchMatchIndex = -1;
+                    win.updateSearch(false);
+                }
             }
             place();
             Qt.callLater(place);
@@ -357,23 +368,30 @@ ApplicationWindow {
         }
     }
 
-    Dialogs.FileDialog {
-        id: openFileDialog
-        title: qsTr("Open File")
-        fileMode: Dialogs.FileDialog.OpenFile
-        nameFilters: [qsTr("Markdown files") + " (*.md *.markdown)", qsTr("All files") + " (*)"]
-        onAccepted: win.requestOpen(selectedFile)
-    }
+    Connections {
+        target: typeof filePicker !== "undefined" ? filePicker : null
 
-    Dialogs.FileDialog {
-        id: saveFileDialog
-        title: qsTr("Save File")
-        fileMode: Dialogs.FileDialog.SaveFile
-        nameFilters: [qsTr("Markdown files") + " (*.md *.markdown)", qsTr("All files") + " (*)"]
-        onAccepted: backend.saveAs(selectedFile)
-        onRejected: {
-            win.awaitingPendingSave = false;
-            win.pendingAction = "";
+        function onOpenSelected(url) {
+            win.requestOpen(url);
+        }
+
+        function onSaveSelected(url) {
+            backend.saveAs(url);
+        }
+
+        function onCancelled(forSave) {
+            if (forSave) {
+                win.awaitingPendingSave = false;
+                win.pendingAction = "";
+            }
+        }
+
+        function onFailed(message, forSave) {
+            if (forSave) {
+                win.awaitingPendingSave = false;
+                win.pendingAction = "";
+            }
+            backend.setStatus(message);
         }
     }
 
@@ -382,6 +400,7 @@ ApplicationWindow {
         objectName: "unsavedChangesDialog"
         fileName: backend.fileName
         darkMode: win.darkMode
+        pageColor: win.pageColor
         textScale: win.textScale
         textColor: win.textColor
         strongTextColor: win.textColor
@@ -410,6 +429,7 @@ ApplicationWindow {
     ExternalChangeDialog {
         id: externalChangeDialog
         darkMode: win.darkMode
+        pageColor: win.pageColor
         textScale: win.textScale
         textColor: win.textColor
         strongTextColor: win.textColor
@@ -425,6 +445,7 @@ ApplicationWindow {
     ShortcutsDialog {
         id: shortcutsDialog
         darkMode: win.darkMode
+        pageColor: win.pageColor
         textScale: win.textScale
         textColor: win.textColor
         activeButtonColor: backend.themeAccent
@@ -751,18 +772,20 @@ ApplicationWindow {
                         replaceSelectionWith("\n");
                         return;
                     }
-                    var lineStart = text.lastIndexOf("\n", cursorPosition - 1) + 1;
-                    // Raw, as its indentation is copied onto the next line.
-                    var line = rawText().slice(lineStart, cursorPosition);
-                    if (backend.insideFence(cursorPosition)) {
+                    var start = selectionStart;
+                    var end = selectionEnd;
+                    var docText = text;
+                    var lineStart = start > 0 ? docText.lastIndexOf("\n", start - 1) + 1 : 0;
+                    if (backend.insideFence(start)) {
                         replaceSelectionWith("\n");
                         return;
                     }
+                    // Raw, as its indentation is copied onto the next line.
+                    var line = rawText().slice(lineStart, start);
                     var match = line.match(/^(\s*)([-+*]|\d+[.)]|>+)\s+(.*)$/);
                     if (match) {
                         if (match[3].length === 0) {
-                            EditorMutations.replaceRange(editor, lineStart,
-                                                         cursorPosition, "\n");
+                            EditorMutations.replaceRange(editor, lineStart, end, "\n");
                         } else {
                             var marker = match[2];
                             if (/^\d/.test(marker))
@@ -777,12 +800,10 @@ ApplicationWindow {
                     // that break would only be a gap nobody asked for.
                     // The break lands on what the selection leaves behind, which
                     // is not the caret's line when it was dragged right to left.
-                    var start = selectionStart;
-                    var end = selectionEnd;
-                    var head = text.slice(text.lastIndexOf("\n", start - 1) + 1, start);
-                    var lineEnd = text.indexOf("\n", end);
-                    var rest = lineEnd < 0 ? text.slice(end)
-                                           : text.slice(end, lineEnd);
+                    var head = docText.slice(lineStart, start);
+                    var lineEnd = docText.indexOf("\n", end);
+                    var rest = lineEnd < 0 ? docText.slice(end)
+                                           : docText.slice(end, lineEnd);
                     if (/^\s*$/.test(head) && /^\s*$/.test(rest)) {
                         replaceSelectionWith("\n");
                         return;
@@ -809,10 +830,11 @@ ApplicationWindow {
 
                     // A selection that ends at the start of a line leaves it be.
                     // lastIndexOf would read -1 as 0, a newline right there.
-                    var start = selectionStart > 0 ? text.lastIndexOf("\n", selectionStart - 1) + 1 : 0;
-                    var end = text.indexOf("\n", Math.max(start, selectionEnd - 1));
+                    var docText = text;
+                    var start = selectionStart > 0 ? docText.lastIndexOf("\n", selectionStart - 1) + 1 : 0;
+                    var end = docText.indexOf("\n", Math.max(start, selectionEnd - 1));
                     if (end < 0)
-                        end = text.length;
+                        end = docText.length;
                     // A line separator breaks a line on screen as a newline does,
                     // and each line keeps the one it had.
                     var parts = rawText().slice(start, end).split(/(\n|\u2028)/);
@@ -932,9 +954,10 @@ ApplicationWindow {
                         return false;
 
                     var start = cursorPosition - 2;
-                    var lineEnd = text.indexOf("\n", cursorPosition);
-                    var line = lineEnd < 0 ? text.slice(cursorPosition)
-                                           : text.slice(cursorPosition, lineEnd);
+                    var docText = text;
+                    var lineEnd = docText.indexOf("\n", cursorPosition);
+                    var line = lineEnd < 0 ? docText.slice(cursorPosition)
+                                           : docText.slice(cursorPosition, lineEnd);
                     // Something on the caret's line and the pair above it is a
                     // paragraph break and nothing else, either the one Return
                     // wrote to end a paragraph or the one the writer is now
@@ -945,7 +968,8 @@ ApplicationWindow {
                         // already in the document. Above a blank line Return
                         // writes a single break too, and so wrote neither of
                         // these.
-                        var above = text.slice(text.lastIndexOf("\n", start - 1) + 1, start);
+                        var aboveStart = start > 0 ? docText.lastIndexOf("\n", start - 1) + 1 : 0;
+                        var above = docText.slice(aboveStart, start);
                         if (/^\s*$/.test(above))
                             return false;
                         // Past that the two Returns leave the same text and the
@@ -958,9 +982,9 @@ ApplicationWindow {
                             return false;
                         // ...and so does the next paragraph, which the pair
                         // would otherwise be pulled up against.
-                        var belowEnd = text.indexOf("\n", lineEnd + 1);
-                        var below = belowEnd < 0 ? text.slice(lineEnd + 1)
-                                                 : text.slice(lineEnd + 1, belowEnd);
+                        var belowEnd = docText.indexOf("\n", lineEnd + 1);
+                        var below = belowEnd < 0 ? docText.slice(lineEnd + 1)
+                                                 : docText.slice(lineEnd + 1, belowEnd);
                         if (!/^\s*$/.test(below))
                             return false;
                     }
@@ -1023,7 +1047,7 @@ ApplicationWindow {
                     if (win.searchUpdating)
                         return;
                     var contentChanged = backend.editorTextChanged();
-                    if (win.searchOpen && contentChanged)
+                    if (win.searchOpen && contentChanged && !win.searchReplacing)
                         win.updateSearch(false);
                 }
 
@@ -1309,14 +1333,19 @@ ApplicationWindow {
                         win.flushSearch();
                         if (win.searchMatchIndex < 0) return;
                         var start = win.searchMatches[win.searchMatchIndex];
-                        var replacement = replaceField.text;
-                        EditorMutations.replaceRange(editor, start,
-                                                     start + searchField.text.length,
-                                                     replacement);
+                        var inserted;
+                        win.searchReplacing = true;
+                        try {
+                            inserted = EditorMutations.replaceRange(editor, start,
+                                                                    start + searchField.text.length,
+                                                                    replaceField.text);
+                        } finally {
+                            win.searchReplacing = false;
+                        }
                         // Carry on past what was just written, so a replacement
                         // the query also matches is not found again.
                         win.searchMatches = backend.searchMatches(searchField.text);
-                        win.searchMatchIndex = win.matchAtOrAfter(start + replacement.length);
+                        win.searchMatchIndex = win.matchAtOrAfter(start + inserted.length);
                         win.showSearchMatch(true);
                     }
                 }
@@ -1328,20 +1357,8 @@ ApplicationWindow {
                     onClicked: {
                         win.flushSearch();
                         var query = searchField.text;
-                        var matches = win.searchMatches;
-                        if (query.length === 0 || matches.length === 0) return;
-                        // One replacement over the span of every match, so a
-                        // single undo takes them all back.
-                        var first = matches[0];
-                        var text = editor.rawText();
-                        var replaced = "";
-                        var position = first;
-                        for (var i = 0; i < matches.length; ++i) {
-                            replaced += text.slice(position, matches[i]) + replaceField.text;
-                            position = matches[i] + query.length;
-                        }
-                        EditorMutations.replaceRange(editor, first, position, replaced);
-                        win.updateSearch(false);
+                        if (query.length === 0 || win.searchMatches.length === 0) return;
+                        backend.replaceAll(query, replaceField.text);
                     }
                 }
 
@@ -1381,6 +1398,9 @@ ApplicationWindow {
         if (geometry.maximized) showMaximized();
     }
 
-    Component.onDestruction: backend.saveWindowGeometry(x, y, width, height, visibility === Window.Maximized)
+    Component.onDestruction: {
+        if (lastWindowVisibility !== Window.FullScreen)
+            backend.saveWindowGeometry(x, y, width, height, lastWindowVisibility === Window.Maximized);
+    }
 
 }
