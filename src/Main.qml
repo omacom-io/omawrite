@@ -372,6 +372,9 @@ ApplicationWindow {
         function onFileOpened() {
             editor.cursorPosition = 0;
             editorFlick.scrollTo(0);
+            // The position saved when the preview opened belongs to the text
+            // that was there; leaving the preview starts the new one at the top.
+            win.editorScrollY = 0;
             if (win.searchOpen) {
                 win.searchMatchIndex = -1;
                 win.updateSearch(false);
