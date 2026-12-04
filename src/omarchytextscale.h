@@ -10,6 +10,7 @@ class OmarchyTextScale : public QObject {
 
 public:
     explicit OmarchyTextScale(QObject *parent = nullptr);
+    OmarchyTextScale(const QString &configDirectory, QObject *parent = nullptr);
     qreal scale() const { return m_scale; }
 
 signals:

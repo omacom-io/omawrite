@@ -8,8 +8,11 @@
 #include <QTextStream>
 
 OmarchyTextScale::OmarchyTextScale(QObject *parent)
-    : QObject(parent),
-      m_configDirectory(QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + "/omarchy") {
+    : OmarchyTextScale(QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + "/omarchy",
+                       parent) {}
+
+OmarchyTextScale::OmarchyTextScale(const QString &configDirectory, QObject *parent)
+    : QObject(parent), m_configDirectory(configDirectory) {
     m_debounce.setSingleShot(true);
     m_debounce.setInterval(80);
     connect(&m_debounce, &QTimer::timeout, this, &OmarchyTextScale::reload);
@@ -26,7 +29,7 @@ OmarchyTextScale::OmarchyTextScale(QObject *parent)
 }
 
 void OmarchyTextScale::watchConfig() {
-    const QString configRoot = QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation);
+    const QString configRoot = QFileInfo(m_configDirectory).absolutePath();
     const QString file = m_configDirectory + "/shell.toml";
     for (const QString &path : m_watcher.files() + m_watcher.directories())
         m_watcher.removePath(path);
